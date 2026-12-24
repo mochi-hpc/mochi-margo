@@ -82,21 +82,24 @@ char* margo_get_config_opt(margo_instance_id mid, int options)
         json_object_new_boolean(mid->abt_profiling_enabled), flags);
 
     // progress_pool and rpc_pool
+    int progress_pool_idx
+        = __margo_abt_find_pool_by_handle(mid->abt, MARGO_PROGRESS_POOL(mid));
+    int rpc_pool_idx
+        = __margo_abt_find_pool_by_handle(mid->abt, MARGO_RPC_POOL(mid));
     if (options & MARGO_CONFIG_USE_NAMES) {
         json_object_object_add_ex(
             root, "progress_pool",
-            json_object_new_string(mid->abt->pools[mid->progress_pool_idx].name),
+            json_object_new_string(mid->abt->pools[progress_pool_idx].name),
             flags);
         json_object_object_add_ex(
             root, "rpc_pool",
-            json_object_new_string(mid->abt->pools[mid->rpc_pool_idx].name),
-            flags);
+            json_object_new_string(mid->abt->pools[rpc_pool_idx].name), flags);
     } else {
-        json_object_object_add_ex(
-            root, "progress_pool",
-            json_object_new_uint64(mid->progress_pool_idx), flags);
-        json_object_object_add_ex(
-            root, "rpc_pool", json_object_new_uint64(mid->rpc_pool_idx), flags);
+        json_object_object_add_ex(root, "progress_pool",
+                                  json_object_new_uint64(progress_pool_idx),
+                                  flags);
+        json_object_object_add_ex(root, "rpc_pool",
+                                  json_object_new_uint64(rpc_pool_idx), flags);
     }
     // serialize
     const char* content
