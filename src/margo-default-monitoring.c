@@ -1457,14 +1457,13 @@ static void __margo_default_monitor_on_remove_pool(
     uint32_t index             = event_args->info->index;
     time_series_clear(&monitor->pool_size_time_series[index]);
     time_series_clear(&monitor->pool_total_size_time_series[index]);
-    memmove(&monitor->pool_size_time_series[index],
-            &monitor->pool_size_time_series[index + 1],
-            (current_num_pools - index)
-                * sizeof(monitor->pool_size_time_series[index]));
-    memmove(&monitor->pool_total_size_time_series[index],
-            &monitor->pool_total_size_time_series[index + 1],
-            (current_num_pools - index)
-                * sizeof(monitor->pool_total_size_time_series[index]));
+    // margo moved the last pool into the freed slot, do the same here
+    if (index != current_num_pools) {
+        monitor->pool_size_time_series[index]
+            = monitor->pool_size_time_series[current_num_pools];
+        monitor->pool_total_size_time_series[index]
+            = monitor->pool_total_size_time_series[current_num_pools];
+    }
     ABT_mutex_unlock(
         ABT_MUTEX_MEMORY_GET_HANDLE(&monitor->pool_time_series_mtx));
 }
