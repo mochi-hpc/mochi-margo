@@ -1995,7 +1995,7 @@ hg_return_t margo_bulk_parallel_transfer(margo_instance_id mid,
                                          size_t            size,
                                          size_t            chunk_size)
 {
-    unsigned    i, j;
+    size_t      i, j;
     hg_return_t hret           = HG_SUCCESS;
     hg_return_t hret_wait      = HG_SUCCESS;
     hg_return_t hret_xfer      = HG_SUCCESS;
@@ -2009,6 +2009,7 @@ hg_return_t margo_bulk_parallel_transfer(margo_instance_id mid,
      * intentionally not drawn from the per-instance request arena (which hands
      * out single objects, not arrays) */
     struct margo_request_struct* reqs = calloc(count, sizeof(*reqs));
+    if (!reqs && count) return HG_NOMEM_ERROR;
 
     for (i = 0; i < count; i++) {
         if (remaining_size < chunk_size) chunk_size = remaining_size;
@@ -2023,19 +2024,20 @@ hg_return_t margo_bulk_parallel_transfer(margo_instance_id mid,
         }
         origin_offset += chunk_size;
         local_offset += chunk_size;
+        remaining_size -= chunk_size;
     }
 
 wait:
+    /* wait for every submitted transfer, even after an error: the ones still
+     * in flight will write into reqs when they complete */
     for (j = 0; j < i; j++) {
         hret_wait = margo_wait_internal(reqs + j);
         if (hret == HG_SUCCESS && hret_wait != HG_SUCCESS) {
             // LCOV_EXCL_START
             hret = hret_wait;
-            goto finish;
             // LCOV_EXCL_END
         }
     }
-finish:
     free(reqs);
     return hret;
 }
