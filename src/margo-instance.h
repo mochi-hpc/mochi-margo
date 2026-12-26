@@ -71,8 +71,9 @@ struct margo_instance {
     struct margo_hg hg;
 
     /* Progress pool and default handler pool (index from abt.pools) */
-    _Atomic unsigned progress_pool_idx;
-    _Atomic unsigned rpc_pool_idx;
+    /* handles rather than indices: removing a pool moves other pools around */
+    _Atomic ABT_pool progress_pool;
+    _Atomic ABT_pool rpc_pool;
 
     /* internal to margo for this particular instance */
     ABT_thread       hg_progress_tid;
@@ -165,9 +166,9 @@ struct margo_instance {
     char* plumber_nic_policy;
 };
 
-#define MARGO_PROGRESS_POOL(mid) (mid)->abt->pools[mid->progress_pool_idx].pool
+#define MARGO_PROGRESS_POOL(mid) (mid)->progress_pool
 
-#define MARGO_RPC_POOL(mid) (mid)->abt->pools[mid->rpc_pool_idx].pool
+#define MARGO_RPC_POOL(mid) (mid)->rpc_pool
 
 typedef enum margo_request_kind {
     MARGO_REQ_EVENTUAL,

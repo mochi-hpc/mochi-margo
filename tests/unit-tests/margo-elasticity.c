@@ -1,5 +1,8 @@
 
+#include <stdlib.h>
+#include <json-c/json.h>
 #include <margo.h>
+#include <margo-monitoring.h>
 #include "munit/munit.h"
 
 static void* test_context_setup(const MunitParameter params[], void* user_data)
@@ -653,10 +656,189 @@ static MunitResult remove_xstream(const MunitParameter params[], void* data)
     return MUNIT_OK;
 }
 
+/* "unused_pool" comes before the progress and RPC pools, so removing it makes
+ * margo move the last pool into its slot. */
+static const char* remove_pool_config
+    = "{\"argobots\":{"
+      "\"pools\":["
+      "{\"name\":\"__primary__\",\"kind\":\"fifo_wait\",\"access\":\"mpmc\"},"
+      "{\"name\":\"unused_pool\",\"kind\":\"fifo_wait\",\"access\":\"mpmc\"},"
+      "{\"name\":\"progress_pool\",\"kind\":\"fifo_wait\",\"access\":\"mpmc\"},"
+      "{\"name\":\"rpc_pool\",\"kind\":\"fifo_wait\",\"access\":\"mpmc\"}"
+      "],"
+      "\"xstreams\":["
+      "{\"name\":\"__primary__\",\"scheduler\":"
+      "{\"type\":\"basic_wait\",\"pools\":[\"__primary__\"]}},"
+      "{\"name\":\"progress_es\",\"scheduler\":"
+      "{\"type\":\"basic_wait\",\"pools\":[\"progress_pool\"]}},"
+      "{\"name\":\"rpc_es\",\"scheduler\":"
+      "{\"type\":\"basic_wait\",\"pools\":[\"rpc_pool\"]}}"
+      "]},"
+      "\"progress_pool\":\"progress_pool\","
+      "\"rpc_pool\":\"rpc_pool\"}";
+
+static void check_progress_and_rpc_pools(margo_instance_id mid,
+                                         ABT_pool          progress_pool,
+                                         ABT_pool          rpc_pool)
+{
+    ABT_pool pool = ABT_POOL_NULL;
+    margo_get_progress_pool(mid, &pool);
+    munit_assert_ptr_equal(pool, progress_pool);
+    margo_get_handler_pool(mid, &pool);
+    munit_assert_ptr_equal(pool, rpc_pool);
+
+    /* the configuration must still name the same pools */
+    char* config = margo_get_config_opt(mid, MARGO_CONFIG_USE_NAMES);
+    munit_assert_not_null(config);
+    struct json_object* json = json_tokener_parse(config);
+    munit_assert_not_null(json);
+    munit_assert_string_equal(
+        json_object_get_string(json_object_object_get(json, "progress_pool")),
+        "progress_pool");
+    munit_assert_string_equal(
+        json_object_get_string(json_object_object_get(json, "rpc_pool")),
+        "rpc_pool");
+    json_object_put(json);
+    free(config);
+}
+
+static MunitResult remove_pool_before_used_pools(const MunitParameter params[],
+                                                 void*                data)
+{
+    (void)params;
+    (void)data;
+
+    struct margo_init_info args = {0};
+    args.json_config            = remove_pool_config;
+    margo_instance_id mid = margo_init_ext("na+sm", MARGO_SERVER_MODE, &args);
+    munit_assert_not_null(mid);
+
+    /* a child instance shares the parent's pools */
+    struct margo_init_info child_args = {0};
+    child_args.parent_mid             = mid;
+    child_args.json_config
+        = "{\"progress_pool\":\"progress_pool\",\"rpc_pool\":\"rpc_pool\"}";
+    margo_instance_id child
+        = margo_init_ext("na+sm", MARGO_SERVER_MODE, &child_args);
+    munit_assert_not_null(child);
+
+    ABT_pool progress_pool = ABT_POOL_NULL;
+    ABT_pool rpc_pool      = ABT_POOL_NULL;
+    margo_get_progress_pool(mid, &progress_pool);
+    margo_get_handler_pool(mid, &rpc_pool);
+
+    hg_return_t ret = margo_remove_pool(mid, "unused_pool");
+    munit_assert_int(ret, ==, HG_SUCCESS);
+
+    check_progress_and_rpc_pools(mid, progress_pool, rpc_pool);
+    check_progress_and_rpc_pools(child, progress_pool, rpc_pool);
+
+    /* RPCs sent to the default handler pool still run */
+    hg_id_t     id     = MARGO_REGISTER(mid, "rpc", void, void, rpc_ult);
+    hg_addr_t   addr   = HG_ADDR_NULL;
+    hg_handle_t handle = HG_HANDLE_NULL;
+    ret                = margo_addr_self(mid, &addr);
+    munit_assert_int(ret, ==, HG_SUCCESS);
+    ret = margo_create(mid, addr, id, &handle);
+    munit_assert_int(ret, ==, HG_SUCCESS);
+    ret = margo_forward_timed(handle, NULL, 5000.0);
+    munit_assert_int(ret, ==, HG_SUCCESS);
+    margo_destroy(handle);
+    margo_addr_free(mid, addr);
+
+    margo_finalize(child);
+    margo_finalize(mid);
+    return MUNIT_OK;
+}
+
+static void save_dump(void* uargs, const char* json_str, size_t size)
+{
+    (void)size;
+    *(struct json_object**)uargs = json_tokener_parse(json_str);
+}
+
+/* Check that every "total_size" sample of a pool is either 0 or expected,
+ * and that expected was sampled at least once. */
+static void check_pool_series(struct json_object* dump,
+                              const char*         pool_name,
+                              uint64_t            expected)
+{
+    struct json_object* series = json_object_object_get(dump, "series");
+    struct json_object* pools  = json_object_object_get(series, "pools");
+    struct json_object* pool   = json_object_object_get(pools, pool_name);
+    munit_assert_not_null(pool);
+    struct json_object* samples = json_object_object_get(pool, "total_size");
+    bool                found   = false;
+    for (size_t i = 0; i < json_object_array_length(samples); i++) {
+        uint64_t value
+            = json_object_get_uint64(json_object_array_get_idx(samples, i));
+        if (value == 0) continue;
+        munit_assert_uint64(value, ==, expected);
+        found = true;
+    }
+    munit_assert_true(found);
+}
+
+static MunitResult remove_pool_time_series(const MunitParameter params[],
+                                           void*                data)
+{
+    (void)params;
+    (void)data;
+
+    struct margo_init_info args = {0};
+    args.monitor                = margo_default_monitor;
+    args.json_config
+        = "{\"monitoring\":{\"config\":{"
+          "\"filename_prefix\":\"margo-elasticity\","
+          "\"time_series\":{\"time_interval_sec\":0.01}}}}";
+    margo_instance_id mid = margo_init_ext("na+sm", MARGO_SERVER_MODE, &args);
+    munit_assert_not_null(mid);
+
+    hg_return_t            ret;
+    struct margo_pool_info pools[4];
+    for (unsigned i = 0; i < 4; i++) {
+        char pool_desc[128];
+        sprintf(pool_desc, "{\"name\":\"my_pool_%u\",\"access\":\"mpmc\"}", i);
+        ret = margo_add_pool_from_json(mid, pool_desc, &pools[i]);
+        munit_assert_int(ret, ==, HG_SUCCESS);
+    }
+
+    /* no ES runs these pools, so the ULTs stay in them: 1 in my_pool_2 and 2
+     * in my_pool_3 */
+    ABT_thread_create(pools[2].pool, my_ult, NULL, ABT_THREAD_ATTR_NULL, NULL);
+    ABT_thread_create(pools[3].pool, my_ult, NULL, ABT_THREAD_ATTR_NULL, NULL);
+    ABT_thread_create(pools[3].pool, my_ult, NULL, ABT_THREAD_ATTR_NULL, NULL);
+    margo_thread_sleep(mid, 500);
+
+    ret = margo_remove_pool(mid, "my_pool_1");
+    munit_assert_int(ret, ==, HG_SUCCESS);
+    margo_thread_sleep(mid, 500);
+
+    struct json_object* dump = NULL;
+    ret                      = margo_monitor_dump(mid, save_dump, &dump, false);
+    munit_assert_int(ret, ==, HG_SUCCESS);
+    munit_assert_not_null(dump);
+    check_pool_series(dump, "my_pool_2", 1);
+    check_pool_series(dump, "my_pool_3", 2);
+    json_object_put(dump);
+
+    /* let the ULTs run so that the pools are empty at finalization */
+    ABT_pool handler_pool = ABT_POOL_NULL;
+    margo_get_handler_pool(mid, &handler_pool);
+    margo_transfer_pool_content(pools[2].pool, handler_pool);
+    margo_transfer_pool_content(pools[3].pool, handler_pool);
+    margo_thread_sleep(mid, 100);
+
+    margo_finalize(mid);
+    return MUNIT_OK;
+}
+
 static MunitTest tests[] = {
     { "/add_pool_from_json", add_pool_from_json, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     { "/add_pool_external", add_pool_external, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     { "/remove_pool", remove_pool, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
+    { "/remove_pool_before_used_pools", remove_pool_before_used_pools, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
+    { "/remove_pool_time_series", remove_pool_time_series, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     { "/add_xstream_from_json", add_xstream_from_json, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     { "/add_xstream_external", add_xstream_external, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     { "/remove_xstream", remove_xstream, test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},

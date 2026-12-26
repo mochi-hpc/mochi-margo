@@ -439,8 +439,8 @@ margo_instance_id margo_init_ext(const char*                   address,
         mid->abt = mid->parent_mid->abt;
     }
 
-    mid->progress_pool_idx = progress_pool_idx;
-    mid->rpc_pool_idx      = rpc_pool_idx;
+    mid->progress_pool = mid->abt->pools[progress_pool_idx].pool;
+    mid->rpc_pool      = mid->abt->pools[rpc_pool_idx].pool;
 
     mid->hg_progress_tid           = ABT_THREAD_NULL;
     mid->hg_progress_shutdown_flag = 0;
