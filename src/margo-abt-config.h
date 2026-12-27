@@ -167,6 +167,12 @@ json_object_t* __margo_abt_to_json(const margo_abt_t* abt, int options);
 
 void __margo_abt_destroy(margo_abt_t* abt);
 
+// Destroys and frees a heap-allocated margo_abt_t. If the calling ULT runs on
+// an execution stream that this has to join, the work is left to a new ULT on
+// the primary execution stream and may still be pending when this function
+// returns.
+void __margo_abt_destroy_and_free(margo_abt_t* abt);
+
 int  __margo_abt_find_pool_by_name(const margo_abt_t* abt, const char* name);
 int  __margo_abt_find_pool_by_handle(const margo_abt_t* abt, ABT_pool pool);
 int  __margo_abt_find_xstream_by_name(const margo_abt_t* abt, const char* name);

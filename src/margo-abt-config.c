@@ -1255,6 +1255,60 @@ void __margo_abt_destroy(margo_abt_t* a)
     }
 }
 
+/* If destroying a would make the calling ULT join the execution stream it runs
+ * on, returns a pool of the primary ES, otherwise ABT_POOL_NULL. */
+static ABT_pool get_handoff_pool(const margo_abt_t* a)
+{
+    ABT_thread  self_ult   = ABT_THREAD_NULL;
+    ABT_xstream self_es    = ABT_XSTREAM_NULL;
+    ABT_bool    is_primary = ABT_FALSE;
+    bool        on_own_es  = false;
+    ABT_pool    pool       = ABT_POOL_NULL;
+
+    /* the primary ULT can't be in that situation unless it shares a pool with
+     * other execution streams, in which case the join migrates it */
+    if (ABT_self_get_thread(&self_ult) != ABT_SUCCESS
+        || ABT_thread_is_primary(self_ult, &is_primary) != ABT_SUCCESS
+        || is_primary || ABT_self_get_xstream(&self_es) != ABT_SUCCESS)
+        return ABT_POOL_NULL;
+
+    for (unsigned i = 0; i < a->xstreams_len; ++i) {
+        const margo_abt_xstream_t* x     = &a->xstreams[i];
+        ABT_bool                   equal = ABT_FALSE;
+        int                        rank  = -1;
+        if (x->margo_free_flag) {
+            ABT_xstream_equal(x->xstream, self_es, &equal);
+            if (equal) on_own_es = true;
+        } else if (ABT_xstream_get_rank(x->xstream, &rank) == ABT_SUCCESS
+                   && rank == 0) {
+            ABT_xstream_get_main_pools(x->xstream, 1, &pool);
+        }
+    }
+
+    return on_own_es ? pool : ABT_POOL_NULL;
+}
+
+static void destroy_and_free_ult(void* arg)
+{
+    margo_abt_t* a = (margo_abt_t*)arg;
+    __margo_abt_destroy(a);
+    free(a);
+}
+
+void __margo_abt_destroy_and_free(margo_abt_t* a)
+{
+    ABT_pool pool = get_handoff_pool(a);
+    if (pool != ABT_POOL_NULL) {
+        /* the margo instance will be gone by the time the ULT runs */
+        a->mid = MARGO_INSTANCE_NULL;
+        if (ABT_thread_create(pool, destroy_and_free_ult, a,
+                              ABT_THREAD_ATTR_NULL, NULL)
+            == ABT_SUCCESS)
+            return;
+    }
+    destroy_and_free_ult(a);
+}
+
 void __margo_abt_lock(const margo_abt_t* abt)
 {
     ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&abt->mtx));

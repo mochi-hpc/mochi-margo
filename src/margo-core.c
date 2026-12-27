@@ -194,10 +194,7 @@ static void margo_cleanup(margo_instance_id mid)
     free(mid->plumber_nic_policy);
 
     MARGO_TRACE(mid, "Destroying Argobots environment");
-    if(!mid->parent_mid) {
-        __margo_abt_destroy(mid->abt);
-        free(mid->abt);
-    }
+    if (!mid->parent_mid) __margo_abt_destroy_and_free(mid->abt);
     if (mid->parent_mid) margo_instance_release(mid->parent_mid);
     free(mid);
 
