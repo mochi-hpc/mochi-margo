@@ -956,15 +956,16 @@ static hg_return_t margo_cb(const struct hg_cb_info* info)
 
     if (req->kind == MARGO_REQ_CALLBACK) {
         if (req->callback.cb) req->callback.cb(req->callback.uargs, hret);
+        // a callback-based request comes from the instance's request arena but
+        // is not handed to the user, hence it has to be released here.
+        mochi_arena_release(mid->request_arena, req);
     } else {
         req->eventual.hret = hret;
         MARGO_EVENTUAL_SET(req->eventual.ev);
+        // req must not be accessed past this point: the waiter may already
+        // have released it or, for a blocking call, unwound the stack frame
+        // that holds it. See issue #333.
     }
-
-    // a callback-based request comes from the instance's request arena but is
-    // not handed to the user, hence it has to be released here.
-    if (req->kind == MARGO_REQ_CALLBACK)
-        mochi_arena_release(mid->request_arena, req);
 
     PROGRESS_NEEDED_DECR(mid);
 
