@@ -427,6 +427,116 @@ static MunitResult init_with_parent_invalid_argobots(
     return MUNIT_OK;
 }
 
+/* From mochi-margo#281 */
+static MunitResult finalize_from_non_primary(const MunitParameter params[],
+                                             void*                data)
+{
+    (void)params;
+    (void)data;
+
+    /* clang-format off */
+    /* five ES sharing the primary pool */
+#define SCHED \
+    "\"scheduler\":{\"pools\":[\"__primary__\"],\"type\":\"basic_wait\"}"
+    const char* config
+        = "{\"argobots\":{"
+          "\"pools\":[{\"name\":\"__primary__\",\"kind\":\"fifo_wait\","
+          "\"access\":\"mpmc\"}],"
+          "\"xstreams\":["
+          "{\"name\":\"__primary__\"," SCHED "},"
+          "{\"name\":\"es1\"," SCHED "},"
+          "{\"name\":\"es2\"," SCHED "},"
+          "{\"name\":\"es3\"," SCHED "},"
+          "{\"name\":\"es4\"," SCHED "}]}}";
+#undef SCHED
+    /* clang-format on */
+
+    struct margo_init_info info = MARGO_INIT_INFO_INITIALIZER;
+    info.json_config            = config;
+    margo_instance_id mid = margo_init_ext("na+sm", MARGO_SERVER_MODE, &info);
+    munit_assert_not_null(mid);
+
+    /* the primary ULT shares its pool with the other ES: let one of them pick
+     * it up */
+    int rank = 0;
+    for (int i = 0; i < 100000 && rank == 0; i++) {
+        ABT_thread_yield();
+        ABT_self_get_xstream_rank(&rank);
+    }
+
+    margo_finalize(mid);
+    munit_assert_int(ABT_initialized(), ==, ABT_ERR_UNINITIALIZED);
+    return MUNIT_OK;
+}
+
+static volatile int slow_rpc_started = 0;
+
+DECLARE_MARGO_RPC_HANDLER(slow_rpc)
+static void slow_rpc(hg_handle_t handle)
+{
+    margo_instance_id mid = margo_hg_handle_get_instance(handle);
+    slow_rpc_started      = 1;
+    margo_thread_sleep(mid, 200);
+    margo_respond(handle, NULL);
+    margo_destroy(handle);
+}
+DEFINE_MARGO_RPC_HANDLER(slow_rpc)
+
+/* margo_finalize() is called while a handler is pending, so the finalization
+ * runs on the execution stream of that handler */
+static MunitResult finalize_with_pending_rpc(const MunitParameter params[],
+                                             void*                data)
+{
+    (void)params;
+    (void)data;
+
+    ABT_init(0, NULL);
+
+    /* server with a progress ES and a handler ES */
+    margo_instance_id server = margo_init("na+sm", MARGO_SERVER_MODE, 1, 1);
+    munit_assert_not_null(server);
+    margo_instance_id client = margo_init("na+sm", MARGO_CLIENT_MODE, 0, 0);
+    munit_assert_not_null(client);
+    hg_id_t server_id
+        = MARGO_REGISTER(server, "slow_rpc", void, void, slow_rpc);
+    hg_id_t client_id = MARGO_REGISTER(client, "slow_rpc", void, void, NULL);
+    munit_assert_int(server_id, ==, client_id);
+
+    char      addr_str[256];
+    hg_size_t addr_str_size = sizeof(addr_str);
+    hg_addr_t addr          = HG_ADDR_NULL;
+    margo_addr_self(server, &addr);
+    margo_addr_to_string(server, addr_str, &addr_str_size, addr);
+    margo_addr_free(server, addr);
+    margo_addr_lookup(client, addr_str, &addr);
+
+    hg_handle_t   handle = HG_HANDLE_NULL;
+    margo_request req    = MARGO_REQUEST_NULL;
+    margo_create(client, addr, client_id, &handle);
+    munit_assert_int(margo_iforward(handle, NULL, &req), ==, HG_SUCCESS);
+    while (!slow_rpc_started) ABT_thread_yield();
+
+    margo_finalize(server); /* returns immediately */
+
+    munit_assert_int(margo_wait(req), ==, HG_SUCCESS);
+    margo_destroy(handle);
+    margo_addr_free(client, addr);
+    margo_finalize(client);
+
+    /* all the execution streams created by margo should get freed */
+    int num_es = 0;
+    for (int i = 0; i < 500; i++) {
+        ABT_xstream_get_num(&num_es);
+        if (num_es == 1) break;
+        usleep(10000);
+        ABT_thread_yield();
+    }
+    munit_assert_int(num_es, ==, 1);
+
+    ABT_finalize();
+    return MUNIT_OK;
+}
+
 static char* protocol_params[] = {"na+sm", NULL};
 
 static char* use_progress_thread_params[] = {"0", "1", NULL};
@@ -457,6 +567,10 @@ static MunitTest tests[] = {
     {"/init-with-parent-pool-by-name", init_with_parent_pool_by_name,
      test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     {"/init-with-parent-invalid-argobots", init_with_parent_invalid_argobots,
+     test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
+    {"/finalize-from-non-primary", finalize_from_non_primary,
+     test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
+    {"/finalize-with-pending-rpc", finalize_with_pending_rpc,
      test_context_setup, test_context_tear_down, MUNIT_TEST_OPTION_NONE, NULL},
     {NULL, NULL, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL}};
 
